@@ -49,7 +49,14 @@
   import { buildActivityMarkdown, formatDrafted } from "../lib/activityExport";
   import { elementToPngBlob } from "../lib/tableImage";
   import { formatDuration, formatSpeed, formatRelativeTime } from "../lib/format";
-  import { formatBytes, liveElapsedMs, requestHeader, sessionID } from "../lib/inflight";
+  import {
+    formatBytes,
+    formatInflightDecodeSpeed,
+    formatTokenCount,
+    liveElapsedMs,
+    requestHeader,
+    sessionID,
+  } from "../lib/inflight";
 
   interface Props {
     metrics: ActivityLogEntry[];
@@ -197,6 +204,10 @@
     if (withModel) cols.push({ id: "model", label: "Model", defaultVisible: true });
     cols.push(
       { id: "request", label: "Request", defaultVisible: true },
+      { id: "req_bytes", label: "Payload", defaultVisible: true },
+      { id: "input_tokens", label: "In Tokens", defaultVisible: true },
+      { id: "output_tokens", label: "Out Tokens", defaultVisible: true },
+      { id: "decode_speed", label: "Decode", defaultVisible: true },
       { id: "identity", label: "Address", defaultVisible: true },
       { id: "user_agent", label: "User Agent", defaultVisible: true },
       { id: "session_id", label: "Session ID", defaultVisible: true },
@@ -818,6 +829,42 @@
                   {:else if columnId === "request"}
                     {@const requestLabel = `${request.method || "-"} ${request.req_path || "-"}`}
                     <MiddleEllipsis value={requestLabel} tailLength={14} className="max-w-[20rem] font-mono text-xs" />
+                  {:else if columnId === "req_bytes"}
+                    <span
+                      class="font-mono text-xs tabular-nums"
+                      title={request.req_bytes > 0 ? `${request.req_bytes.toLocaleString()} bytes` : ""}
+                    >
+                      {request.req_bytes > 0 ? formatBytes(request.req_bytes) : "-"}
+                    </span>
+                  {:else if columnId === "input_tokens"}
+                    <span
+                      class="font-mono text-xs tabular-nums"
+                      title={request.input_tokens > 0
+                        ? request.input_tokens_est
+                          ? "Estimated input tokens (~4 chars/tok)"
+                          : "Exact input tokens from upstream"
+                        : ""}
+                    >
+                      {formatTokenCount(request.input_tokens, request.input_tokens_est)}
+                    </span>
+                  {:else if columnId === "output_tokens"}
+                    <span
+                      class="font-mono text-xs tabular-nums"
+                      title={request.output_tokens > 0
+                        ? request.output_tokens_est
+                          ? "Estimated streamed output tokens (~4 chars/tok)"
+                          : "Exact output tokens from upstream"
+                        : ""}
+                    >
+                      {formatTokenCount(request.output_tokens, request.output_tokens_est)}
+                    </span>
+                  {:else if columnId === "decode_speed"}
+                    <span
+                      class="font-mono text-xs tabular-nums"
+                      title={request.first_token_ms ? `TTFT: ${(request.first_token_ms / 1000).toFixed(2)}s` : ""}
+                    >
+                      {formatInflightDecodeSpeed(request)}
+                    </span>
                   {:else if columnId === "identity"}
                     <MiddleEllipsis value={request.remote_ip} tailLength={8} className="max-w-[12rem] font-mono text-xs" />
                   {:else if columnId === "user_agent"}

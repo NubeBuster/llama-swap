@@ -30,6 +30,8 @@ type ReqContextData struct {
 	ModelID          string
 	Streaming        bool
 	SendLoadingState bool
+	ReqBytes         int64
+	EstInputTokens   int
 	// Metadata is a request-scoped key/value bag that handlers may mutate
 	// while processing. The metrics middleware copies it into ActivityLogEntry.
 	Metadata map[string]string
@@ -570,10 +572,12 @@ func extractContext(r *http.Request) (ReqContextData, error) {
 
 	if strings.Contains(contentType, "application/json") {
 		return ReqContextData{
-			Model:     gjson.GetBytes(bodyBytes, "model").String(),
-			Streaming: gjson.GetBytes(bodyBytes, "stream").Bool(),
-			ApiKey:    apiKey,
-			Metadata:  make(map[string]string),
+			Model:          gjson.GetBytes(bodyBytes, "model").String(),
+			Streaming:      gjson.GetBytes(bodyBytes, "stream").Bool(),
+			ApiKey:         apiKey,
+			ReqBytes:       int64(len(bodyBytes)),
+			EstInputTokens: EstimateJSONInputTokens(bodyBytes),
+			Metadata:       make(map[string]string),
 		}, nil
 	}
 
@@ -595,6 +599,7 @@ func extractContext(r *http.Request) (ReqContextData, error) {
 		Model:     r.FormValue("model"),
 		Streaming: r.FormValue("stream") == "true",
 		ApiKey:    apiKey,
+		ReqBytes:  int64(len(bodyBytes)),
 		Metadata:  make(map[string]string),
 	}, nil
 }

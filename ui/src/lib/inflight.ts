@@ -40,3 +40,26 @@ export function liveElapsedMs(
 ): number {
   return serverElapsedMs + Math.max(0, nowMs - (receivedAtMs ?? nowMs));
 }
+
+export function formatTokenCount(
+  tokens: number | undefined,
+  estimated?: boolean
+): string {
+  if (!tokens || tokens <= 0) return "-";
+  return `${estimated ? "~" : ""}${tokens.toLocaleString()}`;
+}
+
+export function formatInflightDecodeSpeed(request: {
+  output_tokens?: number;
+  output_tokens_est?: boolean;
+  first_token_ms?: number;
+  elapsed_ms: number;
+}): string {
+  if (!request.output_tokens || request.output_tokens <= 0 || !request.first_token_ms) {
+    return "-";
+  }
+  const decodeMs = request.elapsed_ms - request.first_token_ms;
+  if (decodeMs < 100) return "-";
+  const tps = request.output_tokens / (decodeMs / 1000);
+  return `${request.output_tokens_est ? "~" : ""}${tps.toFixed(1)} t/s`;
+}
