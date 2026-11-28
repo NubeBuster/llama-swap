@@ -126,6 +126,12 @@ export interface InflightRequestEntry {
   req_path: string;
   method: string;
   req_headers: Record<string, string>;
+  req_bytes: number;
+  input_tokens: number;
+  input_tokens_est?: boolean;
+  output_tokens: number;
+  output_tokens_est?: boolean;
+  first_token_ms?: number;
   remote_ip: string;
   resp_headers: Record<string, string>;
   resp_bytes: number;

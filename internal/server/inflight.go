@@ -2,8 +2,10 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"sort"
@@ -12,11 +14,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mostlygeek/llama-swap/internal/chain"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
+	"github.com/tidwall/gjson"
 )
 
 const inflightUpdateInterval = 250 * time.Millisecond
@@ -96,7 +100,15 @@ func (t *inflightTracker) Add(r *http.Request, cancel context.CancelFunc) string
 	redactHeaders(entry.ReqHeaders)
 	if data, ok := swaputil.ReadContext(r.Context()); ok {
 		entry.Model = data.ModelID
+		entry.ReqBytes = data.ReqBytes
+		if data.EstInputTokens > 0 {
+			entry.InputTokens = data.EstInputTokens
+			entry.InputTokensEst = true
+		}
 		entry.Metadata = copyMetadata(data.Metadata)
+	}
+	if entry.ReqBytes == 0 && r.ContentLength > 0 {
+		entry.ReqBytes = r.ContentLength
 	}
 
 	t.mu.Lock()
@@ -134,8 +146,25 @@ func (t *inflightTracker) SetResponseHeaders(id string, headers http.Header) {
 	t.mu.Unlock()
 }
 
+type inflightProgress struct {
+	HasExactInput  bool
+	ExactInput     int
+	HasExactOutput bool
+	ExactOutput    int
+	EstOutput      int
+	SawToken       bool
+}
+
+func (p inflightProgress) hasChanges() bool {
+	return p.HasExactInput || p.HasExactOutput || p.EstOutput > 0 || p.SawToken
+}
+
 func (t *inflightTracker) AddResponseBytes(id string, total int) {
-	if total <= 0 {
+	t.AddResponseProgress(id, total, inflightProgress{})
+}
+
+func (t *inflightTracker) AddResponseProgress(id string, total int, progress inflightProgress) {
+	if total <= 0 && !progress.hasChanges() {
 		return
 	}
 
@@ -145,7 +174,27 @@ func (t *inflightTracker) AddResponseBytes(id string, total int) {
 		t.mu.Unlock()
 		return
 	}
-	req.entry.RespBytes += int64(total)
+	if total > 0 {
+		req.entry.RespBytes += int64(total)
+	}
+	if progress.HasExactInput {
+		req.entry.InputTokens = progress.ExactInput
+		req.entry.InputTokensEst = false
+	}
+	if progress.HasExactOutput {
+		req.entry.OutputTokens = progress.ExactOutput
+		req.entry.OutputTokensEst = false
+	} else if progress.EstOutput > req.entry.OutputTokens && (req.entry.OutputTokens == 0 || req.entry.OutputTokensEst) {
+		req.entry.OutputTokens = progress.EstOutput
+		req.entry.OutputTokensEst = true
+	}
+	if progress.SawToken && req.entry.FirstTokenMs == 0 {
+		firstMs := time.Since(req.entry.Timestamp).Milliseconds()
+		if firstMs <= 0 {
+			firstMs = 1
+		}
+		req.entry.FirstTokenMs = firstMs
+	}
 
 	now := time.Now()
 	remaining := inflightUpdateInterval - now.Sub(req.lastEmitted)
@@ -319,11 +368,185 @@ func copyMetadata(metadata map[string]string) map[string]string {
 	return out
 }
 
+const inflightSSEMaxLineBytes = 256 * 1024
+
+type inflightSSEParser struct {
+	buf            []byte
+	discardLine    bool
+	outputChars    int
+	exactInput     int
+	hasExactInput  bool
+	exactOutput    int
+	hasExactOutput bool
+}
+
+func (p *inflightSSEParser) Feed(chunk []byte) inflightProgress {
+	var progress inflightProgress
+	for _, b := range chunk {
+		if b == '\n' {
+			if !p.discardLine && len(p.buf) > 0 {
+				p.parseLine(p.buf, &progress)
+			}
+			p.buf = p.buf[:0]
+			p.discardLine = false
+			continue
+		}
+		if p.discardLine {
+			continue
+		}
+		if len(p.buf) >= inflightSSEMaxLineBytes {
+			p.buf = p.buf[:0]
+			p.discardLine = true
+			continue
+		}
+		p.buf = append(p.buf, b)
+	}
+	if !p.hasExactOutput && p.outputChars > 0 {
+		progress.EstOutput = (p.outputChars + 3) / 4
+	}
+	return progress
+}
+
+func (p *inflightSSEParser) parseLine(raw []byte, progress *inflightProgress) {
+	line := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(line, "data:") {
+		return
+	}
+	payload := strings.TrimSpace(line[len("data:"):])
+	if payload == "" || payload == "[DONE]" {
+		return
+	}
+	payloadBytes := []byte(payload)
+	if !gjson.ValidBytes(payloadBytes) {
+		return
+	}
+
+	ev := gjson.ParseBytes(payloadBytes)
+	evType := ev.Get("type").String()
+
+	switch evType {
+	case "message_start":
+		if mu := ev.Get("message.usage"); mu.IsObject() {
+			total := int(mu.Get("input_tokens").Int() +
+				mu.Get("cache_read_input_tokens").Int() +
+				mu.Get("cache_creation_input_tokens").Int())
+			if total > 0 || mu.Get("input_tokens").Exists() {
+				p.exactInput = total
+				p.hasExactInput = true
+				progress.HasExactInput = true
+				progress.ExactInput = total
+			}
+		}
+	case "content_block_delta":
+		d := ev.Get("delta")
+		if d.Exists() {
+			added := utf8.RuneCountInString(d.Get("text").String()) +
+				utf8.RuneCountInString(d.Get("thinking").String()) +
+				utf8.RuneCountInString(d.Get("partial_json").String())
+			if added > 0 {
+				p.outputChars += added
+				progress.SawToken = true
+			}
+		}
+	case "message_delta":
+		if u := ev.Get("usage"); u.IsObject() && u.Get("output_tokens").Exists() {
+			if out := int(u.Get("output_tokens").Int()); out > 0 {
+				p.exactOutput = out
+				p.hasExactOutput = true
+				progress.HasExactOutput = true
+				progress.ExactOutput = out
+			}
+		}
+	case "response.completed", "response.incomplete":
+		if ru := ev.Get("response.usage"); ru.IsObject() {
+			if in := int(ru.Get("input_tokens").Int()); in > 0 {
+				p.exactInput = in
+				p.hasExactInput = true
+				progress.HasExactInput = true
+				progress.ExactInput = in
+			}
+			if out := int(ru.Get("output_tokens").Int()); out > 0 {
+				p.exactOutput = out
+				p.hasExactOutput = true
+				progress.HasExactOutput = true
+				progress.ExactOutput = out
+			}
+		}
+	default:
+		if strings.HasSuffix(evType, ".delta") {
+			if delta := ev.Get("delta"); delta.Type == gjson.String {
+				if added := utf8.RuneCountInString(delta.String()); added > 0 {
+					p.outputChars += added
+					progress.SawToken = true
+				}
+			}
+		}
+	}
+
+	if delta := ev.Get("choices.0.delta"); delta.Exists() {
+		added := utf8.RuneCountInString(delta.Get("content").String()) +
+			utf8.RuneCountInString(delta.Get("reasoning_content").String()) +
+			utf8.RuneCountInString(delta.Get("reasoning").String())
+		if tc := delta.Get("tool_calls"); tc.Exists() && tc.IsArray() {
+			for _, call := range tc.Array() {
+				fn := call.Get("function")
+				added += utf8.RuneCountInString(fn.Get("name").String())
+				added += utf8.RuneCountInString(fn.Get("arguments").String())
+			}
+		}
+		if added > 0 {
+			p.outputChars += added
+			progress.SawToken = true
+		}
+	}
+
+	if evType != "message_delta" {
+		if u := ev.Get("usage"); u.IsObject() {
+			in := int(u.Get("prompt_tokens").Int())
+			if in == 0 {
+				in = int(u.Get("input_tokens").Int())
+			}
+			if in > 0 {
+				p.exactInput = in
+				p.hasExactInput = true
+				progress.HasExactInput = true
+				progress.ExactInput = in
+			}
+			out := int(u.Get("completion_tokens").Int())
+			if out == 0 {
+				out = int(u.Get("output_tokens").Int())
+			}
+			if out > 0 {
+				p.exactOutput = out
+				p.hasExactOutput = true
+				progress.HasExactOutput = true
+				progress.ExactOutput = out
+			}
+		}
+	}
+
+	if timings := ev.Get("timings"); timings.IsObject() {
+		if in := int(timings.Get("prompt_n").Int() + timings.Get("cache_n").Int()); in > 0 {
+			p.exactInput = in
+			p.hasExactInput = true
+			progress.HasExactInput = true
+			progress.ExactInput = in
+		}
+		if out := int(timings.Get("predicted_n").Int()); out > 0 {
+			p.exactOutput = out
+			p.hasExactOutput = true
+			progress.HasExactOutput = true
+			progress.ExactOutput = out
+		}
+	}
+}
+
 type inflightResponseWriter struct {
 	http.ResponseWriter
 	tracker     *inflightTracker
 	id          string
 	wroteHeader bool
+	sse         *inflightSSEParser
 }
 
 func (w *inflightResponseWriter) WriteHeader(statusCode int) {
@@ -331,6 +554,11 @@ func (w *inflightResponseWriter) WriteHeader(statusCode int) {
 		return
 	}
 	w.wroteHeader = true
+	ct := strings.ToLower(w.Header().Get("Content-Type"))
+	ce := strings.TrimSpace(w.Header().Get("Content-Encoding"))
+	if strings.Contains(ct, "text/event-stream") && ce == "" {
+		w.sse = &inflightSSEParser{}
+	}
 	w.tracker.SetResponseHeaders(w.id, w.Header())
 	w.ResponseWriter.WriteHeader(statusCode)
 }
@@ -340,7 +568,11 @@ func (w *inflightResponseWriter) Write(data []byte) (int, error) {
 		w.WriteHeader(http.StatusOK)
 	}
 	n, err := w.ResponseWriter.Write(data)
-	w.tracker.AddResponseBytes(w.id, n)
+	var progress inflightProgress
+	if w.sse != nil && n > 0 {
+		progress = w.sse.Feed(data[:n])
+	}
+	w.tracker.AddResponseProgress(w.id, n, progress)
 	return n, err
 }
 
@@ -420,6 +652,7 @@ func CreateUpstreamInflightMiddleware(t *inflightTracker, cfg config.Config) cha
 				next.ServeHTTP(w, r)
 				return
 			}
+			populateUpstreamRequestMetrics(r, cfg.MaxRequestBodyBytes())
 
 			ctx, cancel := context.WithCancel(r.Context())
 			defer cancel()
@@ -433,6 +666,44 @@ func CreateUpstreamInflightMiddleware(t *inflightTracker, cfg config.Config) cha
 			next.ServeHTTP(&inflightResponseWriter{ResponseWriter: w, tracker: t, id: id}, r)
 		})
 	}
+}
+
+func populateUpstreamRequestMetrics(r *http.Request, maxBytes int64) {
+	if r.Method != http.MethodPost || r.Body == nil {
+		return
+	}
+	data, ok := swaputil.ReadContext(r.Context())
+	if !ok || data.ReqBytes > 0 {
+		return
+	}
+	if maxBytes <= 0 {
+		maxBytes = config.Config{}.MaxRequestBodyBytes()
+	}
+	if r.ContentLength > maxBytes {
+		data.ReqBytes = r.ContentLength
+		*r = *r.WithContext(swaputil.SetContext(r.Context(), data))
+		return
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	if err != nil {
+		return
+	}
+	if int64(len(bodyBytes)) > maxBytes {
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(bodyBytes), r.Body))
+		if r.ContentLength > 0 {
+			data.ReqBytes = r.ContentLength
+		} else {
+			data.ReqBytes = int64(len(bodyBytes))
+		}
+		*r = *r.WithContext(swaputil.SetContext(r.Context(), data))
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	data.ReqBytes = int64(len(bodyBytes))
+	if strings.Contains(r.Header.Get("Content-Type"), "application/json") {
+		data.EstInputTokens = swaputil.EstimateJSONInputTokens(bodyBytes)
+	}
+	*r = *r.WithContext(swaputil.SetContext(r.Context(), data))
 }
 
 func isModelDispatchedRequest(method, path string) bool {

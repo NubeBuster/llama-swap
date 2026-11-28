@@ -75,17 +75,23 @@ func (e InFlightRequestsEvent) Type() uint32 {
 }
 
 type InflightRequestEntry struct {
-	ID          string            `json:"id"`
-	Timestamp   time.Time         `json:"timestamp"`
-	Model       string            `json:"model"`
-	ReqPath     string            `json:"req_path"`
-	Method      string            `json:"method"`
-	ReqHeaders  map[string]string `json:"req_headers"`
-	RemoteIP    string            `json:"remote_ip"`
-	RespHeaders map[string]string `json:"resp_headers"`
-	RespBytes   int64             `json:"resp_bytes"`
-	ElapsedMs   int64             `json:"elapsed_ms"`
-	Metadata    map[string]string `json:"metadata,omitempty"`
+	ID              string            `json:"id"`
+	Timestamp       time.Time         `json:"timestamp"`
+	Model           string            `json:"model"`
+	ReqPath         string            `json:"req_path"`
+	Method          string            `json:"method"`
+	ReqHeaders      map[string]string `json:"req_headers"`
+	ReqBytes        int64             `json:"req_bytes"`
+	InputTokens     int               `json:"input_tokens"`
+	InputTokensEst  bool              `json:"input_tokens_est"`
+	OutputTokens    int               `json:"output_tokens"`
+	OutputTokensEst bool              `json:"output_tokens_est"`
+	FirstTokenMs    int64             `json:"first_token_ms"`
+	RemoteIP        string            `json:"remote_ip"`
+	RespHeaders     map[string]string `json:"resp_headers"`
+	RespBytes       int64             `json:"resp_bytes"`
+	ElapsedMs       int64             `json:"elapsed_ms"`
+	Metadata        map[string]string `json:"metadata,omitempty"`
 }
 
 type ProfileChangedEvent struct {
